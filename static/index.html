@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#0e1c17">
+  <meta name="description" content="Cartograph turns Shopify, WooCommerce and other storefronts into clean, structured product catalogs you can export as CSV, Excel or JSON.">
+  <title>Cartograph — Catalog studio</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#app">Skip to content</a>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Cartograph">
+      <a class="brand" href="#/new" aria-label="Cartograph home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="m15.6 8.4-2.1 5.1-5.1 2.1 2.1-5.1z"></path>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">Cartograph</span>
+          <span class="brand-sub">Catalog studio</span>
+        </span>
+      </a>
+
+      <nav class="nav" aria-label="Primary">
+        <a class="nav-link" href="#/new" data-nav="new">
+          <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span>New scrape</span>
+        </a>
+        <a class="nav-link" href="#/history" data-nav="history">
+          <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+          <span>Job history</span>
+          <span class="nav-count" id="nav-job-count" hidden></span>
+        </a>
+        <a class="nav-link" href="#/guide" data-nav="guide">
+          <svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4h7a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H2z"/><path d="M22 4h-7a3 3 0 0 0-3 3v13a2 2 0 0 1 2-2h8z"/></svg>
+          <span>Field guide</span>
+        </a>
+      </nav>
+
+      <div class="side-spacer"></div>
+
+      <section class="side-card" aria-label="Responsible scraping">
+        <span class="side-card-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
+        </span>
+        <h3>Responsible by default</h3>
+        <p>robots.txt is respected, requests are paced, and every job can be cancelled mid-flight.</p>
+      </section>
+
+      <dl class="side-stats" aria-label="Catalog totals">
+        <div>
+          <dt>Products saved</dt>
+          <dd id="side-products">—</dd>
+        </div>
+        <div>
+          <dt>Jobs run</dt>
+          <dd id="side-jobs">—</dd>
+        </div>
+      </dl>
+
+      <p class="side-foot">Local-first · v1.0.0</p>
+    </aside>
+
+    <main class="main" id="app" tabindex="-1">
+      <div class="boot">
+        <span class="spinner spinner-lg" aria-hidden="true"></span>
+        <p>Opening the studio…</p>
+      </div>
+    </main>
+  </div>
+
+  <div id="drawer-root"></div>
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <noscript>
+    <div class="noscript">Cartograph needs JavaScript enabled to run in your browser.</div>
+  </noscript>
+
+  <script src="/static/js/app.js" defer></script>
+</body>
+</html>

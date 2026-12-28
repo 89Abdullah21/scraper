@@ -1,0 +1,20 @@
+# Local runtime data (SQLite database with jobs and scraped catalogs)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs and OS junk
+*.log
+.DS_Store
+Thumbs.db
