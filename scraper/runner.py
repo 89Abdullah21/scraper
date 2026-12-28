@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 from .common import (
@@ -78,10 +79,23 @@ def run_job(
     url: str,
     options: dict[str, Any],
     cancel_event: threading.Event,
+    *,
+    time_budget: float | None = None,
 ) -> None:
-    """Execute one scrape job. All exceptions are converted into job state."""
+    """Execute one scrape job. All exceptions are converted into job state.
+
+    ``time_budget`` (seconds) is used when the job runs inline inside an HTTP
+    request on serverless hosting: when the budget runs out the scrape stops
+    gracefully, keeps the products collected so far and is marked cancelled.
+    """
     db = manager.db
     ctx: JobContext | None = None
+    deadline = time.monotonic() + float(time_budget) if time_budget and time_budget > 0 else None
+
+    def should_stop() -> bool:
+        if cancel_event.is_set():
+            return True
+        return deadline is not None and time.monotonic() >= deadline
 
     try:
         if cancel_event.is_set():
@@ -127,7 +141,7 @@ def run_job(
             progress_fn=lambda payload: manager.update_progress(job_id, payload),
             product_fn=lambda product: manager.add_product(job_id, product),
             meta_fn=lambda **fields: manager.update_meta(job_id, **fields),
-            cancel_check=cancel_event.is_set,
+            cancel_check=should_stop,
         )
 
         if detection["platform"] == "shopify" and detection["method"] == "products_json":
@@ -165,13 +179,26 @@ def run_job(
 
     except JobCancelled:
         stats = ctx.build_stats() if ctx else _empty_stats()
-        manager.log(job_id, "warn", "Scrape cancelled by user.")
+        hit_deadline = deadline is not None and time.monotonic() >= deadline
+        if hit_deadline:
+            kept = ctx.found if ctx else 0
+            manager.log(
+                job_id,
+                "warn",
+                f"Time limit reached ({_format_duration(time_budget)}) — stopped early and kept {kept} product(s). "
+                "On serverless hosting a scrape must finish inside one request: raise the function's maxDuration "
+                "with CARTOGRAPH_SYNC_BUDGET, lower the crawl delay, or set Max products for large catalogs.",
+            )
+            cancel_message = f"Time limit reached after {_format_duration(time_budget)} — partial results kept"
+        else:
+            manager.log(job_id, "warn", "Scrape cancelled by user.")
+            cancel_message = "Cancelled by user."
         job = db.get_job(job_id) or {}
         progress = dict(job.get("progress") or {})
         progress.update(
             {
                 "phase": "cancelled",
-                "message": "Cancelled by user.",
+                "message": cancel_message,
                 "processed": ctx.found if ctx else 0,
                 "found": ctx.found if ctx else 0,
                 "unit": "products",

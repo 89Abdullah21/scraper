@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,22 @@ from scraper.jobs import JobManager, normalize_options, parse_bool
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+
+
+def default_data_dir(environ: Any = None) -> Path:
+    """Where the SQLite database lives.
+
+    ``CARTOGRAPH_DATA_DIR`` wins. On Vercel (``VERCEL=1``) the project folder is
+    read-only, so the writable OS temp folder is used instead — see README for
+    what that means for persistence. Locally it stays ``./data``.
+    """
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("CARTOGRAPH_DATA_DIR") or "").strip()
+    if explicit:
+        return Path(explicit)
+    if env.get("VERCEL"):
+        return Path(tempfile.gettempdir()) / "cartograph"
+    return BASE_DIR / "data"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s %(name)s: %(message)s")
 
@@ -79,16 +98,45 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         static_url_path="/static",
     )
     app.config.from_mapping(
-        DATA_DIR=os.environ.get("CARTOGRAPH_DATA_DIR", str(BASE_DIR / "data")),
+        DATA_DIR=str(default_data_dir()),
         MAX_CONTENT_LENGTH=64 * 1024,
         MAX_WORKERS=3,
         RECOVER_STALE=True,
         SEND_FILE_MAX_AGE_DEFAULT=0,
+        # Serverless hosts (Vercel sets VERCEL=1) freeze the function once a
+        # response is sent, so a background worker cannot finish the job there:
+        # jobs run inline inside the POST request instead. Locally they stay in
+        # the background pool. Force either mode with CARTOGRAPH_INLINE_JOBS=1/0.
+        INLINE_JOBS=parse_bool(os.environ.get("CARTOGRAPH_INLINE_JOBS"), bool(os.environ.get("VERCEL"))),
+        # Seconds an inline job may run before it stops early and keeps what it
+        # has. Keep it below vercel.json's maxDuration (300s on Hobby).
+        SYNC_BUDGET=os.environ.get("CARTOGRAPH_SYNC_BUDGET") or 285,
+        # Optional HTTP Basic Auth for public deployments (off when unset).
+        ACCESS_PASSWORD=os.environ.get("CARTOGRAPH_PASSWORD") or "",
+        ACCESS_USER=os.environ.get("CARTOGRAPH_USER") or "cartograph",
     )
     if config:
         app.config.update(config)
     app.json.sort_keys = False
     app.json.ensure_ascii = False
+
+    inline_jobs = bool(app.config.get("INLINE_JOBS"))
+    try:
+        sync_budget = float(app.config.get("SYNC_BUDGET") or 285)
+    except (TypeError, ValueError):
+        sync_budget = 285.0
+    sync_budget = max(1.0, sync_budget)
+    access_password = str(app.config.get("ACCESS_PASSWORD") or "")
+    access_user = str(app.config.get("ACCESS_USER") or "cartograph")
+
+    def _job_not_found() -> tuple[Response, int]:
+        message = "Job not found."
+        if inline_jobs:
+            message = (
+                "Job not found. On serverless hosting each job is stored on the instance that ran it, "
+                "so it can disappear when the instance is recycled — run the scrape again."
+            )
+        return jsonify({"error": message, "code": "not_found"}), 404
 
     data_dir = Path(app.config["DATA_DIR"])
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -100,6 +148,40 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     )
     app.extensions["db"] = db
     app.extensions["manager"] = manager
+
+    # ------------------------------------------------------------- access gate
+    def _auth_challenge() -> Response:
+        if request.path.startswith("/api/"):
+            response = jsonify({"error": "Authentication required.", "code": "unauthorized"})
+            response.status_code = 401
+        else:
+            response = Response("Authentication required.", status=401, mimetype="text/plain")
+        response.headers["WWW-Authenticate"] = 'Basic realm="Cartograph", charset="UTF-8"'
+        return response
+
+    @app.before_request
+    def require_password() -> Response | None:
+        """HTTP Basic Auth, active only when CARTOGRAPH_PASSWORD is set.
+
+        A public Vercel URL is reachable by anyone, so setting a password there
+        keeps the scraper (and its server-side request ability) to yourself.
+        """
+        if not access_password:
+            return None
+        scheme, _, token = (request.headers.get("Authorization") or "").partition(" ")
+        if scheme.lower() == "basic" and token.strip():
+            try:
+                decoded = base64.b64decode(token.strip(), validate=True).decode("utf-8")
+            except Exception:
+                decoded = ""
+            username, sep, supplied = decoded.partition(":")
+            if (
+                sep
+                and hmac.compare_digest(username.encode("utf-8"), access_user.encode("utf-8"))
+                and hmac.compare_digest(supplied.encode("utf-8"), access_password.encode("utf-8"))
+            ):
+                return None
+        return _auth_challenge()
 
     # ----------------------------------------------------------------- headers
     @app.after_request
@@ -131,12 +213,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     # --------------------------------------------------------------------- API
     @app.get("/api/health")
     def health() -> Response:
-        return jsonify({"status": "ok", "version": __version__, "time": utc_now()})
+        return jsonify({
+            "status": "ok",
+            "version": __version__,
+            "time": utc_now(),
+            "mode": "inline" if inline_jobs else "background",
+        })
 
     @app.get("/api/overview")
     def overview() -> Response:
         data = db.overview()
         data["version"] = __version__
+        data["inline_jobs"] = inline_jobs
         return jsonify(data)
 
     @app.post("/api/detect")
@@ -171,14 +259,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             options = normalize_options(data)
         except ValueError as exc:
             return jsonify({"error": str(exc), "code": "bad_request"}), 400
-        job = manager.create_job(options["url"], options)
-        return jsonify(_job_public(job)), 202
+        job = manager.create_job(
+            options["url"],
+            options,
+            inline=inline_jobs,
+            time_budget=sync_budget if inline_jobs else None,
+        )
+        # Inline (serverless) jobs have already finished when they return.
+        return jsonify(_job_public(job)), (200 if inline_jobs else 202)
 
     @app.get("/api/jobs/<job_id>")
     def job_detail(job_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         payload = _job_public(job)
         log_limit = _int_arg("log_limit", 250, 1, 1000)
         payload["logs"] = db.get_logs(job_id, limit=log_limit)
@@ -189,7 +283,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def job_cancel(job_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         if job["status"] not in ("queued", "running"):
             return jsonify({"error": "This job has already finished.", "code": "conflict"}), 409
         manager.cancel_job(job_id)
@@ -203,20 +297,24 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def job_rerun(job_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         try:
-            new_job = manager.restart_job(job_id)
+            new_job = manager.restart_job(
+                job_id,
+                inline=inline_jobs,
+                time_budget=sync_budget if inline_jobs else None,
+            )
         except ValueError as exc:
             return jsonify({"error": str(exc), "code": "bad_request"}), 400
         if new_job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
-        return jsonify(_job_public(new_job)), 202
+            return _job_not_found()
+        return jsonify(_job_public(new_job)), (200 if inline_jobs else 202)
 
     @app.delete("/api/jobs/<job_id>")
     def job_delete(job_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         if job["status"] in ("queued", "running"):
             return jsonify({"error": "Cancel the running job before deleting it.", "code": "conflict"}), 409
         db.delete_job(job_id)
@@ -226,7 +324,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def job_products(job_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         stock = request.args.get("stock", "all")
         if stock not in ("all", "in", "out", "unknown"):
             stock = "all"
@@ -249,7 +347,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def job_product_detail(job_id: str, product_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         product = db.get_product(job_id, product_id)
         if product is None:
             return jsonify({"error": "Product not found.", "code": "not_found"}), 404
@@ -259,7 +357,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def job_export(job_id: str) -> Response:
         job = db.get_job(job_id)
         if job is None:
-            return jsonify({"error": "Job not found.", "code": "not_found"}), 404
+            return _job_not_found()
         fmt = (request.args.get("format") or "csv").strip().lower()
         if fmt not in ("csv", "json", "xlsx"):
             return jsonify({"error": "Unsupported export format. Choose csv, json or xlsx.", "code": "bad_request"}), 400
@@ -273,7 +371,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             data, mimetype, filename = export_job(job, products, fmt)
         except ValueError as exc:
             return jsonify({"error": str(exc), "code": "bad_request"}), 400
-        response = Response(data, mimetype=mimetype)
+        def _chunks(payload: bytes, size: int = 64 * 1024):
+            for start in range(0, len(payload), size):
+                yield payload[start : start + size]
+
+        # A streaming body keeps large exports under serverless response-size
+        # limits (Vercel caps buffered responses at 4.5 MB) and works the same
+        # through waitress locally.
+        response = Response(_chunks(data), mimetype=mimetype)
         response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         response.headers["Content-Length"] = str(len(data))
         response.headers["Cache-Control"] = "no-store"

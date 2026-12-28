@@ -275,6 +275,11 @@
      Sidebar overview
      ====================================================================== */
 
+  // True when the backend runs jobs inside the request (serverless / Vercel).
+  function inlineMode() {
+    return !!(state.overview && state.overview.inline_jobs);
+  }
+
   async function refreshOverview() {
     try {
       const data = await api('/api/overview');
@@ -294,6 +299,15 @@
         badge.textContent = o.total_jobs > 99 ? '99+' : String(o.total_jobs);
       } else {
         badge.hidden = true;
+      }
+    }
+    const modeEl = $('side-mode');
+    if (modeEl) {
+      if (o.inline_jobs) {
+        modeEl.hidden = false;
+        modeEl.innerHTML = '<strong>Serverless mode</strong>Each scrape finishes inside one request; job history is temporary on this host.';
+      } else {
+        modeEl.hidden = true;
       }
     }
   }
@@ -451,7 +465,7 @@
     btn.disabled = newState.starting;
     if (newState.starting) {
       const waiting = newState.detecting && newState.detectingKey === currentDetectKey();
-      btn.innerHTML = '<span class="spinner"></span> ' + (waiting ? 'Analyzing store…' : 'Starting job…');
+      btn.innerHTML = '<span class="spinner"></span> ' + (waiting ? 'Analyzing store…' : inlineMode() ? 'Scraping…' : 'Starting job…');
     } else {
       btn.innerHTML = 'Start scraping ' + icon('arrowRight', 18);
     }
@@ -582,9 +596,10 @@
         respect_robots: !!o.respect_robots,
       };
       if (o.user_agent && o.user_agent.trim()) body.user_agent = o.user_agent.trim();
+      if (inlineMode()) toast('Scraping on the server — this can take a moment.', 'info');
       const job = await api('/api/jobs', { method: 'POST', body: body });
       newState.starting = false;
-      toast('Scrape started — running in the background.', 'success');
+      announceJobStart(job, 'Scrape started — running in the background.');
       location.hash = '#/jobs/' + job.id;
     } catch (err) {
       toast(err.message || 'Could not start the job.', 'error');
@@ -594,6 +609,16 @@
         if (state.route.name === 'new') { renderDetectSlot(); updateAnalyzeButton(); updateStartButton(); }
       }
     }
+  }
+
+  // Background jobs come back "queued"; serverless (inline) jobs are already
+  // finished by the time POST returns, so announce their real outcome.
+  function announceJobStart(job, queuedMessage) {
+    const st = job && job.status;
+    if (st === 'completed') toast('Scrape completed.', 'success');
+    else if (st === 'failed') toast(job.error || 'Scrape failed — see the log for details.', 'error');
+    else if (st === 'cancelled') toast('Scrape stopped early — partial results are kept.', 'info');
+    else toast(queuedMessage, 'success');
   }
 
   async function loadRecent() {
@@ -1361,10 +1386,10 @@
   async function rerunCurrentJob(btn) {
     const job = state.job;
     if (!job) return;
-    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Starting…'; }
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> ' + (inlineMode() ? 'Scraping…' : 'Starting…'); }
     try {
       const created = await api('/api/jobs/' + encodeURIComponent(job.id) + '/rerun', { method: 'POST' });
-      toast('New scrape started.', 'success');
+      announceJobStart(created, 'New scrape started.');
       location.hash = '#/jobs/' + created.id;
     } catch (err) {
       toast(err.message || 'Could not restart the job.', 'error');

@@ -1,0 +1,7 @@
+# Not needed by the deployed function — keeps the upload small.
+.venv/
+data/
+__pycache__/
+*.pyc
+tests/
+start.bat

@@ -14,6 +14,10 @@ env/
 .coverage
 htmlcov/
 
+# Vercel CLI metadata and local env files
+.vercel
+.env*.local
+
 # Logs and OS junk
 *.log
 .DS_Store
