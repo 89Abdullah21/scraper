@@ -168,7 +168,11 @@ def run_job(
         )
         final_progress = {
             "phase": "done",
-            "message": "Completed" if ctx.found else "Completed — no products found",
+            "message": (
+                "Completed — partial catalog"
+                if ctx.partial_reason and ctx.found
+                else ("Completed" if ctx.found else "Completed — no products found")
+            ),
             "processed": ctx.found,
             "total": ctx.found,
             "found": ctx.found,

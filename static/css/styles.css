@@ -1989,6 +1989,11 @@ img {
   line-height: 1.55;
 }
 
+.banner p.banner-kept {
+  margin-top: 8px;
+  font-weight: 600;
+}
+
 .banner-error {
   background: var(--danger-bg);
   border-color: #efc5bc;

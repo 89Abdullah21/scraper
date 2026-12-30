@@ -44,15 +44,40 @@ def scrape_woocommerce_api(ctx: JobContext) -> None:
         if ctx.max_products and ctx.found >= ctx.max_products:
             break
 
-        response = ctx.fetcher.get(
-            endpoint,
-            params={
-                "per_page": PER_PAGE,
-                "page": page,
-                "orderby": "id",
-                "order": "asc",
-            },
-        )
+        try:
+            response = ctx.fetcher.get(
+                endpoint,
+                params={
+                    "per_page": PER_PAGE,
+                    "page": page,
+                    "orderby": "id",
+                    "order": "asc",
+                },
+            )
+        except JobCancelled:
+            raise
+        except ScrapeError as exc:
+            # Only a first-page failure means the endpoint itself is unusable.
+            # Later pages can fail on large catalogs (some stores reject deep
+            # pagination with HTTP 400): keep what was collected and finish.
+            if page == 1 or ctx.found == 0:
+                raise
+            status = getattr(exc, "status_code", None)
+            detail = getattr(exc, "detail", "") or ""
+            reason = f"HTTP {status}" + (f": {detail}" if detail else "") if status else str(exc)
+            keep = ctx.found
+            if status in (429, 500, 502, 503, 504):
+                ctx.partial_reason = (
+                    f"The store's API returned {reason} at page {page}; the {keep} products collected "
+                    "so far are kept. Run the job again with a larger crawl delay to try for more."
+                )
+            else:
+                ctx.partial_reason = (
+                    f"The store's API stopped returning products at page {page} ({reason}); the {keep} "
+                    "products collected so far are kept. The store likely limits how deep its API can be paged."
+                )
+            ctx.warn(ctx.partial_reason)
+            break
         total_header = to_int(response.headers.get("x-wp-total"))
         total_pages = to_int(response.headers.get("x-wp-totalpages"))
         if page == 1 and total_header is not None:

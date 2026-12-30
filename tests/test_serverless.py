@@ -21,7 +21,7 @@ from unittest import mock
 # module-level ``app`` never touches the real ./data directory.
 import app as app_module
 from tests.helpers import FakeStore
-from tests.test_integration import RobotsSite, ShopifySite, WooSite
+from tests.test_integration import HTML_HEADERS, RobotsSite, ShopifySite, WooSite, woo_catalog_page
 
 
 def basic_auth(user: str, password: str) -> dict[str, str]:
@@ -191,17 +191,53 @@ class SlowWooSite(WooSite):
 
     PAGE_SECONDS = 0.4
 
+    def __init__(self, block_wp_json: bool = False, product_count: int = 3) -> None:
+        super().__init__(block_wp_json=block_wp_json)
+        self.product_count = product_count
+
+    def _slow_product_page(self, index: int) -> str:
+        return woo_catalog_page(
+            pid=700 + index,
+            title=f"Slow Product {index}",
+            price_markup='<span class="woocommerce-Price-amount amount">$25.00</span>',
+            sku=f"SLOW-{index}",
+            offer={
+                "@type": "Offer",
+                "price": "25.00",
+                "priceCurrency": "USD",
+                "availability": "https://schema.org/InStock",
+            },
+            categories=("Tableware",),
+            description="<p>Deliberately slow product page.</p>",
+        )
+
     def _handle(self, method: str, path: str, query: dict[str, list[str]], body: bytes):
-        if path.startswith("/product/"):
+        base = self.store.base
+        if path == "/wp-sitemap-posts-product-1.xml":
+            locs = [f"{base}/product/slow-{i}/" for i in range(1, self.product_count + 1)]
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                + "".join(f"<url><loc>{loc}</loc></url>" for loc in locs)
+                + "</urlset>"
+            )
+            return 200, {"Content-Type": "application/xml"}, xml
+        if path.startswith("/product/slow-"):
+            slug = path.rstrip("/").rsplit("/", 1)[-1]
+            try:
+                index = int(slug.split("-")[-1])
+            except ValueError:
+                return 404, HTML_HEADERS, "<html><body>Not found</body></html>"
             time.sleep(self.PAGE_SECONDS)
+            return 200, HTML_HEADERS, self._slow_product_page(index)
         return super()._handle(method, path, query, body)
 
 
 class InlineBudgetTests(InlineJobsTestCase):
-    SYNC_BUDGET = 0.7
+    SYNC_BUDGET = 2.6
 
     def test_time_budget_stops_early_and_keeps_partial_results(self) -> None:
-        site = SlowWooSite(block_wp_json=True)
+        site = SlowWooSite(block_wp_json=True, product_count=8)
         self.track(site.store)
 
         job = self.start_job({"url": site.store.base, "delay": 0, "platform": "woocommerce"})
@@ -210,7 +246,7 @@ class InlineBudgetTests(InlineJobsTestCase):
         self.assertIsNone(job["error"])
         collected = job["stats"]["products"]
         self.assertGreaterEqual(collected, 1, "expected at least one product before the budget ran out")
-        self.assertLessEqual(collected, 2, "the crawl should have been stopped before the last product")
+        self.assertLess(collected, 8, "the crawl should have been stopped before the last product")
         self.assertEqual(job["progress"]["phase"], "cancelled")
         self.assertIn("Time limit reached", job["progress"]["message"])
 
@@ -250,7 +286,7 @@ class AccessGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="cartograph-auth-")
         self._apps: list = []
-        self._build_app({""})
+        self._build_app({})
         self._build_app({"CARTOGRAPH_PASSWORD": "s3cret-pass", "CARTOGRAPH_USER": "owner"})
 
     def _build_app(self, env_overrides: dict[str, str], config: dict | None = None) -> None:
@@ -376,16 +412,17 @@ class DeployConfigTests(unittest.TestCase):
         self.assertEqual(explicit, Path("/custom/place"))
 
     def test_vercel_env_switches_to_inline_jobs_and_temp_storage(self) -> None:
-        with mock.patch.dict(os.environ, self._env_without("VERCEL") | {"VERCEL": "1"}, clear=True):
-            flask_app = app_module.create_app({"RECOVER_STALE": False, "TESTING": True})
+        with mock.patch("tempfile.gettempdir", return_value=self.tmpdir):
+            with mock.patch.dict(os.environ, self._env_without("VERCEL") | {"VERCEL": "1"}, clear=True):
+                flask_app = app_module.create_app({"RECOVER_STALE": False, "TESTING": True})
         self._managers.append(flask_app.extensions["manager"])
         self.assertEqual(flask_app.config["INLINE_JOBS"], True)
-        self.assertEqual(flask_app.config["DATA_DIR"], str(Path(tempfile.gettempdir()) / "cartograph"))
+        self.assertEqual(flask_app.config["DATA_DIR"], str(Path(self.tmpdir) / "cartograph"))
         self.assertEqual(float(flask_app.config["SYNC_BUDGET"]), 285.0)
         client = flask_app.test_client()
         self.assertEqual(client.get("/api/health").get_json()["mode"], "inline")
         # The database really was created under the temp folder.
-        self.assertTrue((Path(tempfile.gettempdir()) / "cartograph" / "cartograph.db").exists())
+        self.assertTrue((Path(self.tmpdir) / "cartograph" / "cartograph.db").exists())
 
     def test_inline_mode_can_be_forced_or_disabled_by_env(self) -> None:
         base = self._env_without()

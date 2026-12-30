@@ -38,7 +38,8 @@ single-page frontend. No cloud service, no account, no external CDN assets.
 - **Polished catalog browser** — search, category/stock filters, sorting, pagination, product drawer with
   overview, image gallery, variant table and raw JSON.
 - **Exports** — variant-level CSV (UTF-8 BOM, spreadsheet-injection safe), formatted 5-sheet Excel
-  workbook, and a full JSON bundle.
+  workbook, and a full JSON bundle. All three stream straight from SQLite, so very large catalogs download
+  without exhausting memory. Collected products stay exportable even for partial, failed or cancelled jobs.
 - **Responsible by default** — `robots.txt` is respected, requests are spaced by a configurable delay,
   retries honour `Retry-After`, jobs can be cancelled, and errors are explained in plain language.
 
@@ -71,10 +72,61 @@ Then open <http://127.0.0.1:5000>.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `5000` | Port the local server listens on. |
-| `CARTOGRAPH_HOST` | `127.0.0.1` | Interface to bind. Keep the default: there is no authentication, so do not expose it to a network you do not trust. |
-| `CARTOGRAPH_DATA_DIR` | `./data` | Folder for `cartograph.db` (jobs, products, logs). |
+| `CARTOGRAPH_HOST` | `127.0.0.1` | Interface to bind. Keep the default locally: unless `CARTOGRAPH_PASSWORD` is set there is no login, so do not expose it to a network you do not trust. |
+| `CARTOGRAPH_DATA_DIR` | `./data` | Folder for `cartograph.db` (jobs, products, logs). On Vercel it defaults to the OS temp folder (`/tmp/cartograph`). |
+| `CARTOGRAPH_PASSWORD` | unset | Optional HTTP Basic Auth password. Set it on any public deployment (Vercel) to keep the scraper to yourself. |
+| `CARTOGRAPH_USER` | `cartograph` | Username for Basic Auth when `CARTOGRAPH_PASSWORD` is set. |
+| `CARTOGRAPH_INLINE_JOBS` | `0` locally, `1` on Vercel | `1` runs the scrape inside the `POST /api/jobs` request (required on serverless); `0` uses background worker threads. |
+| `CARTOGRAPH_SYNC_BUDGET` | `285` | Seconds an inline job may run before it stops gracefully with partial results. Keep it below the function's `maxDuration`. |
 
 `data/` is created automatically on first start and ignored by git.
+
+---
+
+## Deploy on Vercel
+
+The repository is ready to import as a Vercel project (no build step; `vercel.json` sets the
+`flask` framework preset, a 300 s `maxDuration` on `app.py`, and excludes tests, local data and docs):
+
+1. Push the repo to GitHub/GitLab and import it at <https://vercel.com/new>, or run `vercel` with the
+   Vercel CLI. Python 3.12 is selected by `.python-version`; dependencies come from `requirements.txt`.
+2. Add environment variables in **Project Settings → Environment Variables**:
+   - `CARTOGRAPH_PASSWORD` — **strongly recommended** on any public URL. Without it anyone can use your
+     deployment to crawl sites. The browser will prompt for the username and password.
+   - `CARTOGRAPH_USER` — optional, defaults to `cartograph`.
+   - `CARTOGRAPH_SYNC_BUDGET` — optional, default `285` (seconds). Keep it a little below the function
+     `maxDuration` (300 s on Hobby; up to 800 s on Pro — if you raise `maxDuration` in `vercel.json`,
+     raise the budget too, leaving room for response streaming).
+3. Deploy and open the URL, signing in with Basic Auth if you set a password.
+4. Check the mode badge in the sidebar / `GET /api/health` — it should report `"mode": "inline"`.
+
+How serverless mode works:
+
+- Vercel freezes a function once it sends a response, so background workers cannot keep scraping.
+  With `VERCEL=1` (or `CARTOGRAPH_INLINE_JOBS=1`) Cartograph runs the whole job inside the
+  `POST /api/jobs` and `POST /api/jobs/<id>/rerun` request and returns the finished job (`200` instead of
+  the local `202`). The browser waits on the *Start scrape* / *Run again* button, then opens the job page.
+- When `CARTOGRAPH_SYNC_BUDGET` runs out, the job stops cleanly as `cancelled` with a "Time limit reached"
+  message, and every product collected so far stays browsable and exportable.
+- Exports stream in chunks instead of buffering the file in memory, so large CSV/JSON/Excel downloads are
+  not cut off by Vercel's 4.5 MB buffered-response limit. Excel workbooks are assembled in a temporary file
+  while streaming.
+
+Serverless limits to know about:
+
+- **Ephemeral, per-instance storage.** On Vercel the database lives in `/tmp/cartograph`, which belongs to
+  one function instance and is wiped when that instance is recycled. A later request (job page, product
+  list, export) may reach another instance and answer `404 Job not found` (the UI/API explains this).
+  History is therefore best-effort and large jobs can vanish between clicks; run Cartograph locally with
+  `python app.py` when you need durable history or a full multi-hour catalog crawl.
+- **Time budget.** A 300 s Hobby function caps inline scrapes at about five minutes (including the crawl
+  delay). Lower the crawl delay, turn off variation enrichment, cap *Max products*, or run locally for big
+  catalogs. Use a Pro plan `maxDuration` (up to 800 s) plus a matching `CARTOGRAPH_SYNC_BUDGET` if you
+  need longer runs.
+- **Partial catalogs are kept.** If an API stops at a deep page (for example HTTP 400 on page 251 of a
+  25k-product WooCommerce store), the job finishes as a *partial catalog* with a warning and all earlier
+  products still export. Likewise, if a job fails after collecting some products, those products remain
+  listed and downloadable.
 
 ---
 
@@ -162,7 +214,9 @@ every product can be represented in variant-level exports.
 ## Exports
 
 Export buttons live on every finished job page; files are named
-`<domain>_<job-id>_<count>-products.<ext>`.
+`<domain>_<job-id>_<count>-products.<ext>`. Export responses are streamed in 64 KB chunks (no
+`Content-Length`), so even 25k-product / 100k-variant catalogs download with flat memory use, and a job
+that ended as a partial catalog, cancelled, or failed after collecting products can still be exported.
 
 ### CSV — one row per variant
 
@@ -185,8 +239,8 @@ fit, an extra `extra_options` column carries the rest as `name: value; …`.
 
 ### Excel (`.xlsx`) — five formatted sheets
 
-1. **Summary** — job metadata (store, URL, platform, engine, currency, timestamps, settings) and headline
-   statistics, plus a category breakdown.
+1. **Summary** — job metadata (store, URL, platform, engine, currency, timestamps, job ID) and headline
+   product/variant/price/stock statistics.
 2. **Products** — one row per product with pricing, stock, category, tags, image count, variant count, etc.
 3. **Variants** — one row per variant (`product_id`, `product_title`, `variant_id`, `variant_title`,
    `variant_sku`, `gtin`, `price`, `regular_price`, `sale_price`, `currency`, `on_sale`, `in_stock`, …).
@@ -219,18 +273,19 @@ All endpoints speak JSON except the export endpoint. Errors look like `{"error":
 | `GET` | `/api/overview` | Sidebar counters: total jobs/products, counts by status, recent jobs, version. |
 | `POST` | `/api/detect` | Body `{"url", "platform"?, "respect_robots"?}`. Returns platform, method, store name, currency, estimated product count and warnings. `400` bad input, `422` unreachable / not scrapeable, `422` `robots_disallowed`. |
 | `GET` | `/api/jobs?limit=50` | Recent jobs (newest first, `limit` 1–200). |
-| `POST` | `/api/jobs` | Create and queue a job. Body: `{"url", "platform"?, "max_products"?, "delay"?, "fetch_variations"?, "include_out_of_stock"?, "respect_robots"?, "user_agent"?}`. Returns `202` with the job. |
-| `GET` | `/api/jobs/<id>?log_limit=250` | Job status, progress, stats, settings and log lines. |
+| `POST` | `/api/jobs` | Create and queue a job. Body: `{"url", "platform"?, "max_products"?, "delay"?, "fetch_variations"?, "include_out_of_stock"?, "respect_robots"?, "user_agent"?}`. Returns `202` with the job locally, or `200` with the finished/cancelled job in inline (Vercel) mode. |
+| `GET` | `/api/jobs/<id>?log_limit=250` | Job status, progress, stats, settings and log lines. A completed partial catalog carries `stats.partial_reason`. |
 | `POST` | `/api/jobs/<id>/cancel` | Request cancellation of a queued/running job (`409` if already finished). |
-| `POST` | `/api/jobs/<id>/rerun` | Start a new job with the same URL and settings. Returns `202`. |
+| `POST` | `/api/jobs/<id>/rerun` | Start a new job with the same URL and settings. Returns `202` locally, `200` inline. |
 | `DELETE` | `/api/jobs/<id>` | Delete a finished job and its products (`409` while active). |
 | `GET` | `/api/jobs/<id>/products` | Paged products: `page`, `per_page` (1–100), `q`, `category`, `stock` (`all`, `in`, `out`, `unknown`), `sort` (`position`, `price_asc`, `price_desc`, `title_asc`, `title_desc`). |
 | `GET` | `/api/jobs/<id>/products/<product_id>` | One full product record. |
-| `GET` | `/api/jobs/<id>/export?format=csv\|json\|xlsx` | Download the catalog. `404` `empty` when nothing was collected; `409` `not_ready` while an empty job is still running. |
+| `GET` | `/api/jobs/<id>/export?format=csv\|json\|xlsx` | Download the catalog as a streamed response (chunked, no `Content-Length`). Works for any job that has products, including partial/cancelled/failed ones. `404` `empty` when nothing was collected; `409` `not_ready` while an empty job is still running. |
 
-Job statuses: `queued` → `running` → `completed` | `failed` | `cancelled`. Up to **3 jobs** run in
-parallel; extra jobs wait in the queue. Jobs interrupted by a server restart are marked failed on
-startup so nothing stays stuck as "running".
+Job statuses: `queued` → `running` → `completed` | `failed` | `cancelled`. Locally up to **3 jobs** run in
+parallel; extra jobs wait in the queue. In inline (serverless) mode the job runs during the creating
+request instead. Jobs interrupted by a server restart are marked failed on startup so nothing stays stuck
+as "running".
 
 ---
 
@@ -247,7 +302,8 @@ Cartograph is meant for **public catalogue pages**, the same data any visitor se
   network errors and transient `500`/`502`/`504` responses are retried up to twice with backoff. Other
   `4xx` responses are not retried — the job stops with an explanation instead.
 - Cancellation is checked between requests, so a cancelled job stops promptly and keeps whatever it had.
-- The server binds to `127.0.0.1` and has no login — it is a personal desktop tool, not a hosted service.
+- Locally the server binds to `127.0.0.1` and has no login — it is a personal desktop tool, not a hosted
+  service. On a public deployment (Vercel), set `CARTOGRAPH_PASSWORD` to enable HTTP Basic Auth.
 
 Please also:
 
@@ -273,6 +329,14 @@ Please also:
 - **Currency** comes from the feed/Store API or page metadata and may be empty on generic sites.
 - **Very large catalogues**: the public Shopify feed pages 250 products at a time; a full crawl of tens
   of thousands of products takes a while — the crawl delay and request timeouts apply to every page.
+  If a store's API rejects deep pagination (for example WooCommerce Store API `HTTP 400` past a certain
+  page), the job stops gracefully as a **partial catalog**, keeps every product collected so far, and
+  warns in the log/UI; exports still work for all collected products. On serverless hosting the
+  `CARTOGRAPH_SYNC_BUDGET` time limit can stop a long crawl early the same way (status `cancelled`).
+- **Serverless persistence**: on Vercel the SQLite database is stored in the instance's ephemeral `/tmp`,
+  so job history and products can disappear when another instance handles a request or the instance is
+  recycled. Exports are streamed so large files are not truncated by the response size limit, but a
+  multi-hour catalog crawl belongs on a local machine.
 - Some sites rate-limit or block automated clients (HTTP 429/403); the job log explains what happened.
   Try a larger delay, or force the HTML engine if the API path is blocked.
 
@@ -305,7 +369,10 @@ static/
   css/styles.css            styles (no build step)
   js/app.js                 SPA logic (hash routing, views, drawer, polling, downloads)
   favicon.svg
-tests/                      stdlib unittest suite (92 tests) with local fake storefronts
+tests/                      stdlib unittest suite (114 tests) with local fake storefronts
+vercel.json                 Vercel Flask preset, maxDuration 300, deploy file exclusions
+.vercelignore               keeps dev files out of the deployment bundle
+.python-version             Python 3.12 for Vercel
 ```
 
 ### Tech choices
@@ -324,15 +391,17 @@ tests/                      stdlib unittest suite (92 tests) with local fake sto
 ## Tests
 
 ```bash
-python -m unittest            # whole suite, ~50 s, no network required
+python -m unittest            # whole suite, ~40 s, no network required
 python -m unittest tests.test_integration -v
 ```
 
 The suite uses only the standard library `unittest` and spins up local `FakeStore` HTTP servers that
 imitate Shopify, WooCommerce (API and HTML-only), generic JSON-LD stores and robots rules, so it runs
 offline and never touches real shops. It covers the robots parser, pricing/URL helpers, Shopify and
-WooCommerce engines, HTML extraction and sitemap discovery, exporters, and full API integration
-(detect → job → poll → products → exports → rerun/delete, robots enforcement, cancellation, failures).
+WooCommerce engines, HTML extraction and sitemap discovery, streaming exporters, full API integration
+(detect → job → poll → products → exports → rerun/delete, robots enforcement, cancellation, failures,
+WooCommerce deep-pagination partial catalogs, failed jobs with kept products) and the serverless
+Vercel mode (inline jobs, time budgets, access gate, deploy config).
 
 The UI was additionally verified end-to-end in headless Chrome (138 checks: every view at desktop and
 mobile widths, form validation, live progress, cancel/rerun/delete, filters, product drawer, all three
@@ -351,5 +420,7 @@ products).
 | WooCommerce variants lack prices | The HTML fallback was used, or "Fetch variant details from product pages" was off. In HTML mode only the variations embedded in the page can be read. |
 | Generic crawl misses products | The store renders its catalog client-side or hides it from sitemaps. Forcing the platform that matches the store, or entering a specific catalog URL, may help. |
 | Job interrupted by restart | The server stopped while the job was queued/running; interrupted jobs are marked failed on startup so nothing looks stuck. Use *Run again*. |
-| No products in export | The job is still running or collected nothing. Wait for the first products or read the log. |
+| No products in export | The job is still running or collected nothing. Wait for the first products or read the log. If products were collected before a failure/limit they remain browsable and exportable. |
+| Job ends as "Partial catalog" or stops at "Time limit reached" | The store stopped serving deep API pages, or a serverless time budget ran out. All collected products are kept and exportable — raise the delay or time budget, re-run, or use local mode for big catalogs. |
+| Vercel job page/export says "Job not found" | The job lived in `/tmp` on another serverless instance that has since been recycled. Run it again, or deploy/run locally for durable history. |
 | Port 5000 already in use | Start with another port: `PORT=5050 python app.py` (PowerShell: `$env:PORT=5050; python app.py`). |

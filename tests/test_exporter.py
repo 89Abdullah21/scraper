@@ -231,6 +231,44 @@ class XlsxExportTests(unittest.TestCase):
         self.assertIsNone(wb["Products"].auto_filter.ref)
 
 
+class StreamingExportTests(unittest.TestCase):
+    def test_csv_chunks_stream_and_match_the_single_buffer_export(self) -> None:
+        from scraper.exporter import export_csv, iter_csv_chunks
+
+        products = build_products()
+        chunks = list(iter_csv_chunks(lambda: iter(products), chunk_size=64))
+        self.assertGreater(len(chunks), 1, "expected the CSV to be split across several chunks")
+        self.assertEqual(b"".join(chunks), export_csv(products))
+
+    def test_json_chunks_stream_and_stay_valid(self) -> None:
+        from scraper.exporter import export_json, iter_json_chunks
+
+        job = build_job()
+        products = build_products()
+        chunks = list(iter_json_chunks(job, lambda: iter(products), len(products), chunk_size=128))
+        self.assertGreater(len(chunks), 1, "expected the JSON to be split across several chunks")
+        joined = b"".join(chunks)
+        payload = json.loads(joined.decode("utf-8"))
+        expected = json.loads(export_json(job, products).decode("utf-8"))
+        payload.pop("exported_at")
+        expected.pop("exported_at")
+        self.assertEqual(payload, expected)
+        self.assertTrue(joined.rstrip().endswith(b"}"))
+        self.assertIn(b'"products": [', joined)
+
+    def test_xlsx_can_be_written_to_a_stream(self) -> None:
+        from scraper.exporter import write_xlsx
+
+        products = build_products()
+        buffer = io.BytesIO()
+        write_xlsx(build_job(), lambda: iter(products), len(products), buffer)
+        self.assertTrue(buffer.getvalue().startswith(b"PK"))
+        wb = load_workbook(io.BytesIO(buffer.getvalue()))
+        self.assertEqual(wb.sheetnames, ["Summary", "Products", "Variants", "Images", "Attributes"])
+        self.assertEqual(wb["Products"].max_row, 3)
+        self.assertEqual(wb["Variants"].max_row, 5)
+
+
 class ExportJobDispatchTests(unittest.TestCase):
     def test_export_job_formats_and_filename(self) -> None:
         from scraper.exporter import export_job

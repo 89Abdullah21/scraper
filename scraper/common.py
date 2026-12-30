@@ -43,6 +43,9 @@ class ScrapeError(Exception):
     """A user-facing scraping error."""
 
     code = "scrape_error"
+    # HTTP status for errors raised from a non-success response (when known).
+    status_code: int | None = None
+    detail: str = ""
 
 
 class RobotsDisallowed(ScrapeError):

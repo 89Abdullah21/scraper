@@ -902,9 +902,17 @@
         if (!active) {
           refreshOverview();
           if (prevStatus) {
-            if (data.status === 'completed') toast('Scrape completed.', 'success');
-            else if (data.status === 'failed') toast('Scrape failed — see the log for details.', 'error');
-            else if (data.status === 'cancelled') toast('Scrape cancelled. Partial results are kept.', 'info');
+            const collected = Number(data.product_count || 0);
+            if (data.status === 'completed') {
+              if (data.stats && data.stats.partial_reason) toast('Scrape completed with a partial catalog.', 'warn');
+              else toast('Scrape completed.', 'success');
+            } else if (data.status === 'failed') {
+              if (collected > 0) toast('Scrape failed — ' + fmtInt(collected) + ' product' + (collected === 1 ? ' was' : 's were') + ' collected and are kept.', 'error');
+              else toast('Scrape failed — see the log for details.', 'error');
+            } else if (data.status === 'cancelled') {
+              const timedOut = /time limit/i.test((data.progress && data.progress.message) || '');
+              toast(timedOut ? 'Time limit reached. Partial results are kept.' : 'Scrape cancelled. Partial results are kept.', 'info');
+            }
           }
         }
       } else if (active) {
@@ -1069,16 +1077,27 @@
 
   function errorBannerHtml(d) {
     const hints = errorHints(d.error).map((h) => '<li>' + esc(h) + '</li>').join('');
-    return '<div class="banner banner-error" role="alert"><span class="banner-icon">' + icon('alert', 18) + '</span><div class="banner-body"><h3>Scrape failed</h3><p>' + esc(d.error || 'The job stopped with an unknown error.') + '</p><ul class="hint-list">' + hints + '</ul></div></div>';
+    const n = Number(d.product_count || 0);
+    const kept = n > 0
+      ? '<p class="banner-kept">' + fmtInt(n) + ' product' + (n === 1 ? ' was' : 's were') + ' collected before the error and ' + (n === 1 ? 'is' : 'are') + ' kept below — you can still export ' + (n === 1 ? 'it' : 'them') + '.</p>'
+      : '';
+    return '<div class="banner banner-error" role="alert"><span class="banner-icon">' + icon('alert', 18) + '</span><div class="banner-body"><h3>Scrape failed</h3><p>' + esc(d.error || 'The job stopped with an unknown error.') + '</p>' + kept + '<ul class="hint-list">' + hints + '</ul></div></div>';
   }
 
   function terminalStatusHtml(d) {
     const parts = [];
+    const n = Number(d.product_count || (d.stats && d.stats.products) || 0);
     if (d.status === 'failed') {
       parts.push(errorBannerHtml(d));
     } else if (d.status === 'cancelled') {
-      const n = Number(d.product_count || 0);
-      parts.push('<div class="banner banner-info" role="status"><span class="banner-icon">' + icon('info', 18) + '</span><div class="banner-body"><h3>Job cancelled</h3><p>' + (n ? 'You stopped this scrape. The ' + fmtInt(n) + ' product' + (n === 1 ? '' : 's') + ' collected before cancelling are kept below.' : 'You stopped this scrape before any products were collected.') + '</p></div></div>');
+      const timedOut = /time limit/i.test((d.progress && d.progress.message) || '');
+      if (timedOut) {
+        parts.push('<div class="banner banner-warn" role="status"><span class="banner-icon">' + icon('alert', 18) + '</span><div class="banner-body"><h3>Time limit reached</h3><p>' + (n ? 'The scrape stopped when it reached the server time limit. The ' + fmtInt(n) + ' product' + (n === 1 ? '' : 's') + ' collected before that are kept below and can still be exported.' : 'The scrape reached the server time limit before any products were collected. Try a smaller catalog or raise the sync budget where it is safe to do so.') + '</p></div></div>');
+      } else {
+        parts.push('<div class="banner banner-info" role="status"><span class="banner-icon">' + icon('info', 18) + '</span><div class="banner-body"><h3>Job cancelled</h3><p>' + (n ? 'You stopped this scrape. The ' + fmtInt(n) + ' product' + (n === 1 ? '' : 's') + ' collected before cancelling are kept below and can still be exported.' : 'You stopped this scrape before any products were collected.') + '</p></div></div>');
+      }
+    } else if (d.status === 'completed' && d.stats && d.stats.partial_reason) {
+      parts.push('<div class="banner banner-warn" role="status"><span class="banner-icon">' + icon('alert', 18) + '</span><div class="banner-body"><h3>Partial catalog</h3><p>' + esc(d.stats.partial_reason) + (n ? ' The ' + fmtInt(n) + ' product' + (n === 1 ? '' : 's') + ' collected so far ' + (n === 1 ? 'is' : 'are') + ' kept below and can be exported.' : '') + '</p></div></div>');
     } else if (d.status === 'completed' && Number((d.stats && d.stats.products) || 0) === 0) {
       parts.push('<div class="banner banner-warn" role="status"><span class="banner-icon">' + icon('alert', 18) + '</span><div class="banner-body"><h3>No products were found</h3><p>The store responded, but Cartograph could not recognise any product data. The catalog may be empty, hidden behind a filter, or rendered in a way the scraper can\'t read. Try forcing another platform mode, or check the Field guide for tips.</p></div></div>');
     }
@@ -1090,7 +1109,7 @@
     const s = d.stats || {};
     const cur = s.currency || d.currency || '';
     const dur = s.duration_seconds != null ? fmtElapsed(s.duration_seconds) : null;
-    const statusLine = d.status === 'completed' ? 'Completed' : d.status === 'cancelled' ? 'Stopped early' : d.status === 'failed' ? 'Stopped with an error' : (STATUS_LABEL[d.status] || d.status);
+    const statusLine = d.status === 'completed' ? (s.partial_reason ? 'Completed — partial catalog' : 'Completed') : d.status === 'cancelled' ? 'Stopped early' : d.status === 'failed' ? 'Stopped with an error' : (STATUS_LABEL[d.status] || d.status);
     const metaBits = [];
     if (dur) metaBits.push('in ' + dur);
     if (cur) metaBits.push('prices in ' + cur);

@@ -55,6 +55,9 @@ class JobContext:
 
         self.started_monotonic = time.monotonic()
         self.found = 0
+        # Set by an engine when it had to stop paginating before the end of the
+        # catalog (e.g. the store API refuses pages past a depth limit).
+        self.partial_reason: str | None = None
         self._seen_ids: set[str] = set()
         self._price_sum = 0.0
         self._price_count = 0
@@ -216,7 +219,7 @@ class JobContext:
     def build_stats(self) -> dict[str, Any]:
         c = self._stats_counters
         top_categories = sorted(self._categories.items(), key=lambda kv: (-kv[1], kv[0].lower()))[:60]
-        return {
+        stats = {
             "products": self.found,
             "variants": c["variants"],
             "images": c["images"],
@@ -237,3 +240,6 @@ class JobContext:
             "categories": [{"name": name, "count": count} for name, count in top_categories],
             "duration_seconds": round(time.monotonic() - self.started_monotonic, 2),
         }
+        if self.partial_reason:
+            stats["partial_reason"] = self.partial_reason
+        return stats

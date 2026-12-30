@@ -457,22 +457,33 @@ class Database:
         finally:
             conn.close()
 
-    def get_all_products(self, job_id: str) -> list[dict[str, Any]]:
+    def iter_products(self, job_id: str, batch_size: int = 200):
+        """Yield decoded products in catalog order one batch at a time.
+
+        Used by exports so large catalogs (25k+ products / 100k+ variants) never
+        have to be materialised in memory all at once.
+        """
         conn = self._connect()
         try:
-            rows = conn.execute(
+            cursor = conn.execute(
                 "SELECT data_json FROM products WHERE job_id = ? ORDER BY position ASC, product_id ASC",
                 (job_id,),
-            ).fetchall()
-            products: list[dict[str, Any]] = []
-            for row in rows:
-                try:
-                    products.append(json.loads(row["data_json"]))
-                except (TypeError, ValueError):
-                    continue
-            return products
+            )
+            size = max(1, int(batch_size))
+            while True:
+                rows = cursor.fetchmany(size)
+                if not rows:
+                    break
+                for row in rows:
+                    try:
+                        yield json.loads(row["data_json"])
+                    except (TypeError, ValueError):
+                        continue
         finally:
             conn.close()
+
+    def get_all_products(self, job_id: str) -> list[dict[str, Any]]:
+        return list(self.iter_products(job_id))
 
     # ---------------------------------------------------------------- overview
     def overview(self) -> dict[str, Any]:

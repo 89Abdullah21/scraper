@@ -17,6 +17,7 @@ import math
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from openpyxl import load_workbook
 
@@ -930,7 +931,9 @@ class ShopifyJobTests(AppTestCase):
         self.assertEqual(csv_resp.mimetype, "text/csv")
         expected_csv_name = f"127.0.0.1_{job_id[:8]}_3-products.csv"
         self.assertEqual(csv_resp.headers["Content-Disposition"], f'attachment; filename="{expected_csv_name}"')
-        self.assertEqual(csv_resp.headers["Content-Length"], str(len(csv_resp.data)))
+        # Export bodies are streamed: no Content-Length is set so responses can
+        # exceed serverless buffered-response limits.
+        self.assertNotIn("Content-Length", csv_resp.headers)
         self.assertEqual(csv_resp.headers["Cache-Control"], "no-store")
         self.assertTrue(csv_resp.data.startswith(b"\xef\xbb\xbf"))
         rows = list(csv.reader(io.StringIO(csv_resp.data.decode("utf-8-sig"), newline="")))
@@ -1288,6 +1291,64 @@ class WooApiJobTests(AppTestCase):
         self.assertEqual(rows[3][col["option_1_name"]], "")
         self.assertEqual(rows[4][col["stock_status"]], "out_of_stock")
         self.assertEqual(rows[1][col["currency"]], "USD")
+
+    def test_store_api_pagination_error_keeps_partial_catalog(self) -> None:
+        """A deep-page HTTP 400 (like the 25k-product Junaid Jamshed scrape) keeps earlier pages."""
+
+        class PagingFailureWooSite(WooSite):
+            def _handle(self, method: str, path: str, query: dict[str, list[str]], body: bytes):
+                if path == "/wp-json/wc/store/v1/products":
+                    page = int((query.get("page") or ["1"])[0])
+                    if page > 1:
+                        # FakeStore JSON-encodes dict payloads and adds the content type.
+                        return 400, {}, {"code": "rest_invalid_param", "message": "Invalid parameter(s): page"}
+                return super()._handle(method, path, query, body)
+
+        site = PagingFailureWooSite()
+        self.track(site.store)
+        with mock.patch("scraper.engines.woocommerce.PER_PAGE", 2):
+            job = self.run_job({"url": site.store.base, "delay": 0})
+        job_id = job["id"]
+
+        self.assertEqual(job["status"], "completed", job.get("error"))
+        self.assertIsNone(job["error"])
+        self.assertEqual(job["product_count"], 2)
+        self.assertEqual(job["stats"]["products"], 2)
+        reason = job["stats"]["partial_reason"]
+        self.assertIn("page 2", reason)
+        self.assertIn("HTTP 400", reason)
+        self.assertIn("Invalid parameter(s): page", reason)
+        self.assertEqual(job["progress"]["message"], "Completed — partial catalog")
+        self.assertTrue(
+            any(entry["level"] == "warn" and "page 2" in entry["message"] for entry in job["logs"]),
+            job["logs"],
+        )
+
+        listing = self.products(job_id)
+        self.assertEqual(listing["total"], 2)
+        self.assertEqual([item["id"] for item in listing["items"]], ["501", "502"])
+        self.assertEqual(listing["job_status"], "completed")
+        self.assertEqual(self.product(job_id, "501")["title"], "Glazed Carafe")
+
+        # The partial catalog is fully exportable in all three formats.
+        csv_resp = self.client.get(f"/api/jobs/{job_id}/export?format=csv")
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertNotIn("Content-Length", csv_resp.headers)
+        rows = list(csv.reader(io.StringIO(csv_resp.data.decode("utf-8-sig"), newline="")))
+        self.assertEqual(len(rows), 4)  # header + 2 carafe variants + 1 bowl
+        self.assertEqual([row[rows[0].index("product_id")] for row in rows[1:]], ["501", "501", "502"])
+
+        json_resp = self.client.get(f"/api/jobs/{job_id}/export?format=json")
+        self.assertEqual(json_resp.status_code, 200)
+        payload = json_resp.get_json(force=True)
+        self.assertEqual(payload["product_count"], 2)
+        self.assertEqual(payload["job"]["stats"]["partial_reason"], reason)
+
+        xlsx_resp = self.client.get(f"/api/jobs/{job_id}/export?format=xlsx")
+        self.assertEqual(xlsx_resp.status_code, 200)
+        workbook = load_workbook(io.BytesIO(xlsx_resp.data))
+        self.assertEqual(workbook["Products"].max_row, 3)
+        self.assertEqual(workbook["Variants"].max_row, 4)
 
     def test_store_api_without_variation_enrichment(self) -> None:
         site = WooSite()
@@ -1731,6 +1792,53 @@ class EdgeCaseTests(AppTestCase):
         self.assertIn("No product pages could be discovered", job["error"])
         self.assertEqual(job["product_count"], 0)
         self.assertEqual(job["progress"]["phase"], "failed")
+
+    def test_failed_job_keeps_collected_products_browsable_and_exportable(self) -> None:
+        """When a cookie-cutter failure ends the job, earlier products must remain available."""
+
+        class PagingFailureShopifySite(ShopifySite):
+            def _handle(self, method: str, path: str, query: dict[str, list[str]], body: bytes):
+                if path == "/products.json":
+                    page = int((query.get("page") or ["1"])[0])
+                    if page > 1:
+                        return 400, {}, {"errors": "invalid page"}
+                return super()._handle(method, path, query, body)
+
+        site = PagingFailureShopifySite()
+        self.track(site.store)
+        with mock.patch("scraper.engines.shopify.PAGE_SIZE", 2):
+            job = self.run_job({"url": site.store.base, "delay": 0})
+        job_id = job["id"]
+
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("HTTP 400", job["error"])
+        self.assertEqual(job["product_count"], 2)
+        self.assertEqual(job["stats"]["products"], 2)
+        self.assertEqual(job["progress"]["phase"], "failed")
+        self.assertEqual(job["progress"]["found"], 2)
+
+        listing = self.products(job_id)
+        self.assertEqual(listing["total"], 2)
+        self.assertEqual(listing["job_status"], "failed")
+        self.assertEqual([item["id"] for item in listing["items"]], ["1001", "1002"])
+        self.assertEqual(self.product(job_id, "1001")["title"], "Trail Pack 30L")
+
+        csv_resp = self.client.get(f"/api/jobs/{job_id}/export?format=csv")
+        self.assertEqual(csv_resp.status_code, 200)
+        rows = list(csv.reader(io.StringIO(csv_resp.data.decode("utf-8-sig"), newline="")))
+        self.assertEqual(len(rows), 5)  # header + 3 trail-pack variants + 1 mug
+
+        json_resp = self.client.get(f"/api/jobs/{job_id}/export?format=json")
+        self.assertEqual(json_resp.status_code, 200)
+        payload = json_resp.get_json(force=True)
+        self.assertEqual(payload["product_count"], 2)
+        self.assertEqual([p["id"] for p in payload["products"]], ["1001", "1002"])
+
+        xlsx_resp = self.client.get(f"/api/jobs/{job_id}/export?format=xlsx")
+        self.assertEqual(xlsx_resp.status_code, 200)
+        workbook = load_workbook(io.BytesIO(xlsx_resp.data))
+        self.assertEqual(workbook["Products"].max_row, 3)
+        self.assertEqual(workbook["Variants"].max_row, 5)
 
     def test_cancel_running_job_preserves_partial_results(self) -> None:
         site = WooSite(block_wp_json=True)

@@ -25,7 +25,12 @@ from scraper.common import (
 )
 from scraper.db import Database
 from scraper.detect import VALID_PLATFORMS, detect_store
-from scraper.exporter import export_job
+from scraper.exporter import (
+    export_headers,
+    iter_csv_chunks,
+    iter_json_chunks,
+    write_xlsx,
+)
 from scraper.jobs import JobManager, normalize_options, parse_bool
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -358,29 +363,59 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         job = db.get_job(job_id)
         if job is None:
             return _job_not_found()
-        fmt = (request.args.get("format") or "csv").strip().lower()
-        if fmt not in ("csv", "json", "xlsx"):
-            return jsonify({"error": "Unsupported export format. Choose csv, json or xlsx.", "code": "bad_request"}), 400
-        products = db.get_all_products(job_id)
-        if not products:
+        product_count = db.count_products(job_id)
+        try:
+            fmt, mimetype, filename = export_headers(job, request.args.get("format"), product_count)
+        except ValueError as exc:
+            return jsonify({"error": str(exc), "code": "bad_request"}), 400
+        if not product_count:
             if job["status"] in ("queued", "running"):
                 message = "No products have been collected yet. Try exporting once the job has produced some results."
                 return jsonify({"error": message, "code": "not_ready"}), 409
             return jsonify({"error": "This job has no products to export.", "code": "empty"}), 404
-        try:
-            data, mimetype, filename = export_job(job, products, fmt)
-        except ValueError as exc:
-            return jsonify({"error": str(exc), "code": "bad_request"}), 400
-        def _chunks(payload: bytes, size: int = 64 * 1024):
-            for start in range(0, len(payload), size):
-                yield payload[start : start + size]
 
-        # A streaming body keeps large exports under serverless response-size
-        # limits (Vercel caps buffered responses at 4.5 MB) and works the same
-        # through waitress locally.
-        response = Response(_chunks(data), mimetype=mimetype)
+        # Exports are produced lazily and streamed in 64 KB chunks: a large
+        # catalog (25k+ products / 100k+ variants) is never materialised in
+        # RAM, which keeps the app responsive locally and under serverless
+        # memory/response limits (Vercel caps buffered responses at 4.5 MB).
+        if fmt == "xlsx":
+            fd, tmp_path = tempfile.mkstemp(prefix="cartograph-export-", suffix=".xlsx")
+            os.close(fd)
+
+            def _remove_temp() -> None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+            try:
+                write_xlsx(job, lambda: db.iter_products(job_id), product_count, tmp_path)
+            except Exception:
+                _remove_temp()
+                raise
+
+            def _file_chunks():
+                try:
+                    with open(tmp_path, "rb") as handle:
+                        while True:
+                            chunk = handle.read(64 * 1024)
+                            if not chunk:
+                                break
+                            yield chunk
+                finally:
+                    _remove_temp()
+
+            body = _file_chunks()
+            response = Response(body, mimetype=mimetype)
+            response.call_on_close(_remove_temp)
+        elif fmt == "csv":
+            response = Response(iter_csv_chunks(lambda: db.iter_products(job_id)), mimetype=mimetype)
+        else:
+            response = Response(
+                iter_json_chunks(job, lambda: db.iter_products(job_id), product_count),
+                mimetype=mimetype,
+            )
         response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-        response.headers["Content-Length"] = str(len(data))
         response.headers["Cache-Control"] = "no-store"
         return response
 

@@ -15,6 +15,7 @@ from .common import (
     RateLimitedError,
     RobotsDisallowed,
     ScrapeError,
+    clean_text,
     domain_from_url,
     path_and_query,
     store_origin,
@@ -251,23 +252,36 @@ class HttpFetcher:
             return response
 
         domain = domain_from_url(str(response.url))
+        detail = ""
+        if status not in (401, 403, 429):
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    detail = clean_text(body.get("message"))[:240]
+            except Exception:
+                detail = ""
         if status in (401, 403):
-            raise BlockedError(
+            error: ScrapeError = BlockedError(
                 f"{domain} blocked the request (HTTP {status}). The site may have bot protection "
                 "or the endpoint may be disabled. Try again with a slower crawl delay."
             )
-        if status == 429:
-            raise RateLimitedError(
+        elif status == 429:
+            error = RateLimitedError(
                 f"{domain} rate-limited the request (HTTP 429) even after retries. "
                 "Increase the crawl delay, wait a few minutes, or try again later."
             )
-        if status in (404, 410):
-            raise NotFoundError(f"{domain} returned HTTP {status} for {path_and_query(url)}.")
-        if status >= 500:
-            raise ScrapeError(
+        elif status in (404, 410):
+            error = NotFoundError(f"{domain} returned HTTP {status} for {path_and_query(url)}.")
+        elif status >= 500:
+            error = ScrapeError(
                 f"{domain} returned a server error (HTTP {status}). Try again in a moment."
             )
-        raise ScrapeError(f"{domain} returned an unexpected response (HTTP {status}).")
+        else:
+            suffix = f": {detail}" if detail else "."
+            error = ScrapeError(f"{domain} returned an unexpected response (HTTP {status}){suffix}")
+        error.status_code = status
+        error.detail = detail
+        raise error
 
     def get(self, url: str, **kwargs: Any) -> httpx.Response:
         return self.request("GET", url, **kwargs)
